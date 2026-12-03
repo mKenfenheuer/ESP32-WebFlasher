@@ -114,7 +114,7 @@ details summary{cursor:pointer;font-weight:650}
     <div class="drop" id="drop">Drop .bin files here or click to choose<input type="file" id="fileInput" accept=".bin,application/octet-stream" multiple hidden></div>
     <div class="pending" id="pendingBox" hidden>
       <table><thead><tr><th>Offset</th><th>File</th><th class="num">Size</th><th style="width:40px"></th></tr></thead><tbody id="pending"></tbody></table>
-      <div class="row" style="margin-top:10px"><button class="primary" id="btnUpload">Upload</button><button id="btnClearPending">Clear</button><span class="small muted" id="uploadStatus"></span></div>
+      <div class="row" style="margin-top:10px"><button class="primary" id="btnUploadFlash">Upload &amp; flash</button><button id="btnUpload">Upload only</button><button id="btnClearPending">Clear</button><span class="small muted" id="uploadStatus"></span></div>
       <div class="hint">Typical offsets: bootloader 0x1000 (ESP32, ESP32-S2), 0x0 (S3, C2, C3, C6, H2), 0x2000 (C5, P4); partition table 0x8000; boot_app0 0xe000; application 0x10000; merged image 0x0.</div>
     </div>
   </section>
@@ -317,7 +317,10 @@ function uploadOne(p, onProgress) {
   });
 }
 
-async function uploadAll() {
+// Uploads all pending files. With flashAfter, flashes exactly the uploaded
+// images afterwards, using the options of the Target card.
+async function uploadAll(flashAfter) {
+  if (!pending.length) return;
   for (const p of pending) {
     const v = Number(p.offset);
     if (!/^(0x[0-9a-f]+|\d+)$/i.test(p.offset) || v % 0x1000) {
@@ -325,7 +328,8 @@ async function uploadAll() {
       return;
     }
   }
-  $('btnUpload').disabled = true;
+  $('btnUpload').disabled = $('btnUploadFlash').disabled = true;
+  const uploaded = [];
   try {
     while (pending.length) {
       const p = pending[0];
@@ -334,17 +338,22 @@ async function uploadAll() {
       for (const f of files) if (f.offset === Number(p.offset)) selected.delete(f.file);
       selected.add(d.file);
       saveSelection();
+      uploaded.push(d.file);
       pending.shift();
       renderPending();
       await loadFiles();
     }
     $('uploadStatus').textContent = '';
-    toast('Upload complete');
+    if (flashAfter) {
+      await startFlash(uploaded);
+    } else {
+      toast('Upload complete');
+    }
   } catch (e) {
     $('uploadStatus').textContent = '';
     toast('Upload failed: ' + e.message, true);
   } finally {
-    $('btnUpload').disabled = false;
+    $('btnUpload').disabled = $('btnUploadFlash').disabled = busy;
   }
 }
 
@@ -354,21 +363,25 @@ $('fileInput').onchange = e => { addPending(e.target.files); e.target.value = ''
 drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); addPending(e.dataTransfer.files); };
-$('btnUpload').onclick = uploadAll;
+$('btnUpload').onclick = () => uploadAll(false);
+$('btnUploadFlash').onclick = () => uploadAll(true);
 $('btnClearPending').onclick = () => { pending = []; renderPending(); };
 
 // ---------- jobs
-$('btnFlash').onclick = async () => {
-  const chosen = files.filter(f => selected.has(f.file));
-  if (!chosen.length) return toast('Select at least one image', true);
+async function startFlash(fileNames) {
   try {
     await api('/api/flash', {
-      files: chosen.map(f => f.file).join(','),
+      files: fileNames.join(','),
       baud: $('baud').value, flashSize: $('flashSize').value,
       verify: $('verify').checked ? 1 : 0, reset: $('resetAfter').checked ? 1 : 0
     });
     poll();
   } catch (e) { toast(e.message, true); }
+}
+$('btnFlash').onclick = () => {
+  const chosen = files.filter(f => selected.has(f.file)).map(f => f.file);
+  if (!chosen.length) return toast('Select at least one image', true);
+  startFlash(chosen);
 };
 $('btnDetect').onclick = () => api('/api/detect', {}).then(poll).catch(e => toast(e.message, true));
 $('btnReset').onclick = () => api('/api/reset', {}).then(poll).catch(e => toast(e.message, true));
@@ -414,7 +427,7 @@ async function poll() {
     $('pct').textContent = s.total ? pct + '%' : ' ';
     $('bytes').textContent = s.total ? kb(s.done) + ' / ' + kb(s.total) + ' · ' + (s.elapsedMs / 1000).toFixed(1) + ' s' : '';
 
-    for (const id of ['btnFlash', 'btnDetect', 'btnReset', 'btnUpload']) $(id).disabled = busy;
+    for (const id of ['btnFlash', 'btnDetect', 'btnReset', 'btnUpload', 'btnUploadFlash']) $(id).disabled = busy;
     $('btnCancel').hidden = !busy;
 
     if (s.log.length) appendTerm($('log'), s.log.join('\n') + '\n', 50000);

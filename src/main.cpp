@@ -224,6 +224,8 @@ static void handleUploadData() {
   }
 }
 
+static int startFlashFromRequest(const String &list, String &err);
+
 static void handleUploadDone() {
   if (uploadError.length()) {
     sendError(400, uploadError);
@@ -233,9 +235,21 @@ static void handleUploadDone() {
     sendError(400, "no file received");
     return;
   }
+  String file = uploadPath.substring(strlen(kFwDir) + 1);
   JsonDocument doc;
   doc["ok"] = true;
-  doc["file"] = uploadPath.substring(strlen(kFwDir) + 1);
+  doc["file"] = file;
+  // flash=1: flash the uploaded image right away (options as for /api/flash).
+  if (server.arg("flash") == "1") {
+    String err;
+    int code = startFlashFromRequest(file, err);
+    if (code != 200) {
+      doc["ok"] = false;
+      doc["error"] = "stored, but flashing did not start: " + err;
+      return sendJson(code, doc);
+    }
+    doc["flashing"] = true;
+  }
   sendJson(200, doc);
 }
 
@@ -247,9 +261,10 @@ static void handleDelete() {
   sendOk();
 }
 
-static void handleFlash() {
+// Starts a flash job for a comma-separated list of stored files. Options come
+// from the request: baud, flashSize, verify, reset. Returns an HTTP status.
+static int startFlashFromRequest(const String &list, String &err) {
   std::vector<FlashImage> images;
-  String list = server.arg("files");
   int start = 0;
   while (start < (int)list.length()) {
     int comma = list.indexOf(',', start);
@@ -259,11 +274,16 @@ static void handleFlash() {
     file.trim();
     if (file.isEmpty()) continue;
     FlashImage img;
-    if (!validStoredFile(file) || !parseStoredName(file, img.offset, img.name))
-      return sendError(400, "invalid file name: " + file);
+    if (!validStoredFile(file) || !parseStoredName(file, img.offset, img.name)) {
+      err = "invalid file name: " + file;
+      return 400;
+    }
     img.path = String(kFwDir) + "/" + file;
     File f = LittleFS.open(img.path, "r");
-    if (!f) return sendError(404, "file not found: " + file);
+    if (!f) {
+      err = "file not found: " + file;
+      return 404;
+    }
     img.size = f.size();
     f.close();
     images.push_back(img);
@@ -276,8 +296,13 @@ static void handleFlash() {
   if (server.hasArg("verify")) opts.verify = server.arg("verify") != "0";
   if (server.hasArg("reset")) opts.resetAfter = server.arg("reset") != "0";
 
+  return flasher.startFlash(images, opts, err) ? 200 : 409;
+}
+
+static void handleFlash() {
   String err;
-  if (!flasher.startFlash(images, opts, err)) return sendError(409, err);
+  int code = startFlashFromRequest(server.arg("files"), err);
+  if (code != 200) return sendError(code, err);
   sendOk();
 }
 

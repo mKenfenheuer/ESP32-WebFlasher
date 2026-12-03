@@ -77,7 +77,7 @@ Change the access point password in the **WiFi** card, or with `-DDEFAULT_AP_PAS
 
 ## Flashing a target
 
-1. Drop the `.bin` files onto the upload area. The UI suggests an offset from the file name (`bootloader`, `partitions`, `boot_app0`, `merged`, everything else 0x10000). Check the offsets, then click **Upload**.
+1. Drop the `.bin` files onto the upload area. The UI suggests an offset from the file name (`bootloader`, `partitions`, `boot_app0`, `merged`, everything else 0x10000). Check the offsets, then click **Upload & flash** to flash exactly these files right away, or **Upload only** to store them for later.
 2. Tick the images to flash. A new upload replaces the selection of an image at the same offset.
 3. Click **Detect chip** to check the wiring (optional).
 4. Choose the baud rate and the target's flash size, then click **Flash selected images**.
@@ -105,7 +105,7 @@ All POST endpoints take form-encoded parameters and return `{"ok": true}` or `{"
 |---|---|---|
 | GET | `/api/status` | `log` (first log line), `mon` (monitor position): state, progress, chip, new log lines and serial output |
 | GET | `/api/files` | Stored images and storage usage |
-| POST | `/api/upload?offset=0x10000` | multipart file field `file` |
+| POST | `/api/upload?offset=0x10000` | multipart file field `file`; add `&flash=1` (and optionally `baud`, `flashSize`, `verify`, `reset`) to flash the image right after the upload |
 | POST | `/api/delete` | `file` (stored name, e.g. `00010000_firmware.bin`) |
 | POST | `/api/flash` | `files` (comma-separated stored names), `baud`, `flashSize` (bytes), `verify` (0/1), `reset` (0/1) |
 | POST | `/api/detect`, `/api/reset`, `/api/cancel` | none |
@@ -114,13 +114,19 @@ All POST endpoints take form-encoded parameters and return `{"ok": true}` or `{"
 | GET | `/api/scan` | Starts a WiFi scan; call again until `running` is false to get `networks` |
 | POST | `/api/reboot` | none |
 
-Example: upload an application and flash it.
+Example: upload an application and flash it in one request, then follow the job.
 
 ```bash
 F=http://esp-flasher.local
-curl -F file=@.pio/build/esp32dev/firmware.bin "$F/api/upload?offset=0x10000"
-curl -d files=00010000_firmware.bin -d baud=460800 -d flashSize=4194304 "$F/api/flash"
+curl -F file=@.pio/build/esp32dev/firmware.bin "$F/api/upload?offset=0x10000&flash=1&baud=921600"
 curl -s "$F/api/status" | jq '{state, phase, done, total, error}'
+```
+
+Several stored images in one job:
+
+```bash
+curl -d files=00001000_bootloader.bin,00008000_partitions.bin,0000e000_boot_app0.bin,00010000_firmware.bin \
+     -d baud=460800 -d flashSize=4194304 "$F/api/flash"
 ```
 
 Images are stored as `/fw/<offset in hex, 8 digits>_<name>`, so the offset is part of the stored name.
