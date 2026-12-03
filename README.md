@@ -165,3 +165,7 @@ QEMU_DIR=~/tools/qemu test/qemu/run.sh esp32c3
 ```
 
 Verified with QEMU `esp-develop-9.2.2-20261109` on ESP32, ESP32-S3, C3, C5, C6 and H2. Known emulator issues: the emulated ESP32 ROM stops answering after a baud change (esptool behaves the same, so the script keeps 115200 for it), and the emulated ESP32-S3 ROM sometimes panics on the first `SYNC`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
