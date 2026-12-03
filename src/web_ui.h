@@ -114,8 +114,8 @@ details summary{cursor:pointer;font-weight:650}
     <div class="drop" id="drop">Drop .bin files here or click to choose<input type="file" id="fileInput" accept=".bin,application/octet-stream" multiple hidden></div>
     <div class="pending" id="pendingBox" hidden>
       <table><thead><tr><th>Offset</th><th>File</th><th class="num">Size</th><th style="width:40px"></th></tr></thead><tbody id="pending"></tbody></table>
-      <div class="row" style="margin-top:10px"><button class="primary" id="btnUploadFlash">Upload &amp; flash</button><button id="btnUpload">Upload only</button><button id="btnClearPending">Clear</button><span class="small muted" id="uploadStatus"></span></div>
-      <div class="hint">Typical offsets: bootloader 0x1000 (ESP32, ESP32-S2), 0x0 (S3, C2, C3, C6, H2), 0x2000 (C5, P4); partition table 0x8000; boot_app0 0xe000; application 0x10000; merged image 0x0.</div>
+      <div class="row" style="margin-top:10px"><button class="primary" id="btnDirect">Flash now (not stored)</button><button id="btnUpload">Store on flasher</button><button id="btnClearPending">Clear</button><span class="small muted" id="uploadStatus"></span></div>
+      <div class="hint"><b>Flash now</b> streams the files straight into the target without storing them (any size). <b>Store on flasher</b> keeps them in the list above for flashing more boards later. Typical offsets: bootloader 0x1000 (ESP32, ESP32-S2), 0x0 (S3, C2, C3, C6, H2), 0x2000 (C5, P4); partition table 0x8000; boot_app0 0xe000; application 0x10000; merged image 0x0.</div>
     </div>
   </section>
   <section class="card" id="wiringCard">
@@ -317,19 +317,20 @@ function uploadOne(p, onProgress) {
   });
 }
 
-// Uploads all pending files. With flashAfter, flashes exactly the uploaded
-// images afterwards, using the options of the Target card.
-async function uploadAll(flashAfter) {
-  if (!pending.length) return;
+function pendingOffsetsValid() {
   for (const p of pending) {
-    const v = Number(p.offset);
-    if (!/^(0x[0-9a-f]+|\d+)$/i.test(p.offset) || v % 0x1000) {
+    if (!/^(0x[0-9a-f]+|\d+)$/i.test(p.offset) || Number(p.offset) % 0x1000) {
       toast(p.file.name + ': offset must be a multiple of 0x1000', true);
-      return;
+      return false;
     }
   }
-  $('btnUpload').disabled = $('btnUploadFlash').disabled = true;
-  const uploaded = [];
+  return true;
+}
+
+// Stores all pending files on the flasher.
+async function uploadAll() {
+  if (!pending.length || !pendingOffsetsValid()) return;
+  $('btnUpload').disabled = $('btnDirect').disabled = true;
   try {
     while (pending.length) {
       const p = pending[0];
@@ -338,23 +339,70 @@ async function uploadAll(flashAfter) {
       for (const f of files) if (f.offset === Number(p.offset)) selected.delete(f.file);
       selected.add(d.file);
       saveSelection();
-      uploaded.push(d.file);
       pending.shift();
       renderPending();
       await loadFiles();
     }
     $('uploadStatus').textContent = '';
-    if (flashAfter) {
-      await startFlash(uploaded);
-    } else {
-      toast('Upload complete');
-    }
+    toast('Stored on the flasher');
   } catch (e) {
     $('uploadStatus').textContent = '';
     toast('Upload failed: ' + e.message, true);
   } finally {
-    $('btnUpload').disabled = $('btnUploadFlash').disabled = busy;
+    $('btnUpload').disabled = $('btnDirect').disabled = busy;
   }
+}
+
+// Streams all pending files straight to the target; nothing is stored. The
+// flasher answers once the job is done. Its web server is busy meanwhile, so
+// progress comes from the upload itself (which runs at flash speed).
+let directRunning = false;
+function flashDirect() {
+  if (!pending.length || !pendingOffsetsValid()) return;
+  const list = pending.slice();
+  const q = new URLSearchParams({
+    offsets: list.map(p => p.offset).join(','),
+    sizes: list.map(p => p.file.size).join(','),
+    names: list.map(p => p.file.name.replace(/,/g, '_')).join(','),
+    baud: $('baud').value, flashSize: $('flashSize').value,
+    verify: $('verify').checked ? 1 : 0, reset: $('resetAfter').checked ? 1 : 0
+  });
+  const fd = new FormData();
+  for (const p of list) fd.append('file', p.file, p.file.name);
+  const total = list.reduce((n, p) => n + p.file.size, 0);
+  const t0 = Date.now();
+  directRunning = true;
+  for (const id of ['btnDirect', 'btnUpload', 'btnFlash', 'btnDetect', 'btnReset']) $(id).disabled = true;
+  const show = (phase, frac) => {
+    $('state').textContent = 'busy'; $('state').className = 'badge busy';
+    $('phase').textContent = phase;
+    $('bar').className = 'progress';
+    $('bar').firstElementChild.style.width = Math.floor(frac * 100) + '%';
+    $('pct').textContent = Math.floor(frac * 100) + '%';
+    $('bytes').textContent = kb(Math.round(frac * total)) + ' / ' + kb(total) + ' \u00b7 ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s';
+  };
+  show('Connecting to target...', 0);
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/flash-direct?' + q);
+  xhr.upload.onprogress = e => {
+    if (!e.lengthComputable) return;
+    const f = e.loaded / e.total;
+    show(f < 1 ? 'Flashing directly (not stored)' : 'Finishing and verifying...', Math.min(f, 0.99));
+  };
+  const done = (ok, msg) => {
+    directRunning = false;
+    $('uploadStatus').textContent = '';
+    if (ok) { pending = []; renderPending(); toast('Flashed ' + list.length + ' file' + (list.length > 1 ? 's' : '') + ' directly'); }
+    else toast('Direct flash failed: ' + msg, true);
+    poll();
+  };
+  xhr.onload = () => {
+    let d = {};
+    try { d = JSON.parse(xhr.responseText); } catch (e) {}
+    done(xhr.status === 200 && d.ok, d.error || ('HTTP ' + xhr.status));
+  };
+  xhr.onerror = () => done(false, 'network error');
+  xhr.send(fd);
 }
 
 const drop = $('drop');
@@ -363,8 +411,8 @@ $('fileInput').onchange = e => { addPending(e.target.files); e.target.value = ''
 drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); addPending(e.dataTransfer.files); };
-$('btnUpload').onclick = () => uploadAll(false);
-$('btnUploadFlash').onclick = () => uploadAll(true);
+$('btnUpload').onclick = uploadAll;
+$('btnDirect').onclick = flashDirect;
 $('btnClearPending').onclick = () => { pending = []; renderPending(); };
 
 // ---------- jobs
@@ -385,7 +433,10 @@ $('btnFlash').onclick = () => {
 };
 $('btnDetect').onclick = () => api('/api/detect', {}).then(poll).catch(e => toast(e.message, true));
 $('btnReset').onclick = () => api('/api/reset', {}).then(poll).catch(e => toast(e.message, true));
-$('btnCancel').onclick = () => api('/api/cancel', {}).catch(e => toast(e.message, true));
+$('btnCancel').onclick = () => {
+  if (!confirm('Cancel the job? The region being written stays erased, so the target will not boot until it is flashed again.')) return;
+  api('/api/cancel', {}).catch(e => toast(e.message, true));
+};
 
 // ---------- monitor & log
 function monitorParams(clear) {
@@ -408,9 +459,12 @@ function appendTerm(el, text, max) {
 let pollTimer = null, monitorSynced = false;
 async function poll() {
   clearTimeout(pollTimer);
+  // During a direct flash the request itself shows the progress.
+  if (directRunning) { pollTimer = setTimeout(poll, 1000); return; }
   let next = 1000;
   try {
     const s = await api('/api/status?log=' + logSeq + '&mon=' + monPos);
+    if (directRunning) { pollTimer = setTimeout(poll, 1000); return; }
     busy = s.state === 'busy';
     next = busy ? 400 : s.monitor.enabled ? 300 : 1000;
 
@@ -427,7 +481,7 @@ async function poll() {
     $('pct').textContent = s.total ? pct + '%' : ' ';
     $('bytes').textContent = s.total ? kb(s.done) + ' / ' + kb(s.total) + ' · ' + (s.elapsedMs / 1000).toFixed(1) + ' s' : '';
 
-    for (const id of ['btnFlash', 'btnDetect', 'btnReset', 'btnUpload', 'btnUploadFlash']) $(id).disabled = busy;
+    for (const id of ['btnFlash', 'btnDetect', 'btnReset', 'btnUpload', 'btnDirect']) $(id).disabled = busy;
     $('btnCancel').hidden = !busy;
 
     if (s.log.length) appendTerm($('log'), s.log.join('\n') + '\n', 50000);

@@ -7,6 +7,7 @@ Typical uses: flashing boards in the field or in a production line, and updating
 ## Features
 
 - Web UI served by the flasher itself. It needs no internet access, so it also works in access point mode.
+- Direct flashing: files stream from the browser into the target without being stored, at full flash speed and for any image size.
 - Image storage on LittleFS (about 2.3 MB on 4 MB boards, about 6.3 MB on 8 MB boards). You upload once and flash any number of targets.
 - Several images per job (bootloader, partition table, boot_app0, application), each at its own offset.
 - Chip detection for ESP32, ESP32-S2, S3, C2, C3, C5, C6, C61, H2 and P4.
@@ -77,7 +78,9 @@ Change the access point password in the **WiFi** card, or with `-DDEFAULT_AP_PAS
 
 ## Flashing a target
 
-1. Drop the `.bin` files onto the upload area. The UI suggests an offset from the file name (`bootloader`, `partitions`, `boot_app0`, `merged`, everything else 0x10000). Check the offsets, then click **Upload & flash** to flash exactly these files right away, or **Upload only** to store them for later.
+1. Drop the `.bin` files onto the upload area. The UI suggests an offset from the file name (`bootloader`, `partitions`, `boot_app0`, `merged`, everything else 0x10000). Check the offsets, then either:
+   - click **Flash now (not stored)**: the files stream straight from the browser into the target. Nothing is stored on the flasher, so any image size works. Steps 2 to 4 are not needed.
+   - click **Store on flasher** to keep them for flashing more boards later.
 2. Tick the images to flash. A new upload replaces the selection of an image at the same offset.
 3. Click **Detect chip** to check the wiring (optional).
 4. Choose the baud rate and the target's flash size, then click **Flash selected images**.
@@ -108,16 +111,26 @@ All POST endpoints take form-encoded parameters and return `{"ok": true}` or `{"
 | POST | `/api/upload?offset=0x10000` | multipart file field `file`; add `&flash=1` (and optionally `baud`, `flashSize`, `verify`, `reset`) to flash the image right after the upload |
 | POST | `/api/delete` | `file` (stored name, e.g. `00010000_firmware.bin`) |
 | POST | `/api/flash` | `files` (comma-separated stored names), `baud`, `flashSize` (bytes), `verify` (0/1), `reset` (0/1) |
+| POST | `/api/flash-direct` | multipart, one `file` part per image; `offsets` and `sizes` (comma-separated, one entry per part, in order), optional `names`, plus the `/api/flash` options. Nothing is stored; the response arrives when the job has finished and carries its result |
 | POST | `/api/detect`, `/api/reset`, `/api/cancel` | none |
 | POST | `/api/monitor` | `enabled` (0/1), `baud`, `clear` (0/1) |
 | GET/POST | `/api/config` | `ssid`, `pass`, `appass`, `rx`, `tx`, `en`, `boot` |
 | GET | `/api/scan` | Starts a WiFi scan; call again until `running` is false to get `networks` |
 | POST | `/api/reboot` | none |
 
-Example: upload an application and flash it in one request, then follow the job.
+Example: flash bootloader, partition table and application directly, without storing them. The call returns when flashing has finished.
 
 ```bash
 F=http://esp-flasher.local
+B=.pio/build/esp32dev
+size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+curl -F file=@$B/bootloader.bin -F file=@$B/partitions.bin -F file=@$B/firmware.bin \
+  "$F/api/flash-direct?offsets=0x1000,0x8000,0x10000&sizes=$(size $B/bootloader.bin),$(size $B/partitions.bin),$(size $B/firmware.bin)&baud=921600"
+```
+
+Store an application and flash it in one request, then follow the job:
+
+```bash
 curl -F file=@.pio/build/esp32dev/firmware.bin "$F/api/upload?offset=0x10000&flash=1&baud=921600"
 curl -s "$F/api/status" | jq '{state, phase, done, total, error}'
 ```
@@ -149,6 +162,8 @@ The flasher talks to the ROM loader directly and does not upload esptool's RAM s
 ## Limitations
 
 - No compressed transfer, no full chip erase (both need the stub loader). `FLASH_BEGIN` erases only the regions it writes.
+- A cancelled or failed job leaves the region it was writing erased: the target does not boot until that image is flashed again.
+- While a direct flash runs, the flasher's web server serves only that request; the UI shows the progress of the upload, which runs at flash speed.
 - The flash size is not detected; select it in the UI. It only limits which offsets are accepted.
 - No flash encryption or secure-boot workflows.
 - The web UI has no authentication. Use it on a trusted network, or set an access point password.

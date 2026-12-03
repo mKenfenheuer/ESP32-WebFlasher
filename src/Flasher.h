@@ -5,6 +5,8 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
+#include <freertos/stream_buffer.h>
+
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -12,7 +14,7 @@
 #include "EspLoader.h"
 
 struct FlashImage {
-  String path;  // file on LittleFS
+  String path;  // file on LittleFS; empty for images streamed from a request
   String name;  // display name
   uint32_t offset = 0;
   uint32_t size = 0;
@@ -34,6 +36,18 @@ class Flasher {
   TargetPins pins();
 
   bool startFlash(std::vector<FlashImage> images, const FlashOptions &opts, String &err);
+
+  // Direct flashing without storage: starts a job that writes the images in
+  // the given order from data passed to streamWrite() (all images back to
+  // back, each exactly img.size bytes).
+  bool startStream(std::vector<FlashImage> images, const FlashOptions &opts, String &err);
+  // Blocks until the data is queued. Returns false once the job no longer
+  // takes data (it failed or was cancelled).
+  bool streamWrite(const uint8_t *data, size_t len);
+  // Tells the job that no more data comes (the client went away).
+  void streamAbort();
+  // Waits for the running job to finish; returns its result.
+  bool waitForResult(uint32_t timeoutMs, String &err);
   bool startDetect(String &err);
   bool startReset(String &err);
   void cancel();
@@ -47,7 +61,7 @@ class Flasher {
   void status(JsonDocument &doc, uint32_t logSince, uint32_t monSince);
 
  private:
-  enum class JobType { Flash, Detect, Reset };
+  enum class JobType { Flash, Stream, Detect, Reset };
   enum class State { Idle, Busy, Ok, Error };
 
   struct Job {
@@ -59,6 +73,8 @@ class Flasher {
   static void taskEntry(void *arg);
   void taskLoop();
   bool submit(std::unique_ptr<Job> job, String &err);
+  static bool validateImages(std::vector<FlashImage> images, const FlashOptions &opts, String &err);
+  bool readStream(uint8_t *buf, size_t len, String &err);
   void run(Job &job);
   bool runFlash(Job &job, String &err);
   bool runDetect(String &err);
@@ -98,6 +114,11 @@ class Flasher {
   static constexpr size_t kMonSize = 16 * 1024;
   char _mon[kMonSize];
   uint32_t _monPos = 0;  // number of bytes ever received
+
+  // Direct flashing
+  StreamBufferHandle_t _stream = nullptr;
+  volatile bool _streamOpen = false;     // a stream job is queued or running
+  volatile bool _streamAborted = false;  // the client stopped sending
 
   // Owned by the task
   volatile bool _cancel = false;

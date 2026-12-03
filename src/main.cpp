@@ -169,11 +169,18 @@ static void handleFiles() {
   sendJson(200, doc);
 }
 
+// The core calls upload callbacks for raw (non-multipart) bodies too, and
+// server.upload() is then invalid: only handle real multipart uploads.
+static bool isMultipartUpload() {
+  return server.header("Content-Type").startsWith("multipart/form-data");
+}
+
 static File uploadFile;
 static String uploadError;
 static String uploadPath;
 
 static void handleUploadData() {
+  if (!isMultipartUpload()) return;
   HTTPUpload &up = server.upload();
   switch (up.status) {
     case UPLOAD_FILE_START: {
@@ -227,6 +234,10 @@ static void handleUploadData() {
 static int startFlashFromRequest(const String &list, String &err);
 
 static void handleUploadDone() {
+  // Take the state of this request and clear it for the next one.
+  String uploadError = ::uploadError, uploadPath = ::uploadPath;
+  ::uploadError = "";
+  ::uploadPath = "";
   if (uploadError.length()) {
     sendError(400, uploadError);
     return;
@@ -261,6 +272,133 @@ static void handleDelete() {
   sendOk();
 }
 
+static FlashOptions flashOptionsFromRequest() {
+  FlashOptions opts;
+  uint32_t v;
+  if (parseNumber(server.arg("baud"), v)) opts.baud = v;
+  if (parseNumber(server.arg("flashSize"), v)) opts.flashSize = v;
+  if (server.hasArg("verify")) opts.verify = server.arg("verify") != "0";
+  if (server.hasArg("reset")) opts.resetAfter = server.arg("reset") != "0";
+  return opts;
+}
+
+static std::vector<String> splitList(const String &list) {
+  std::vector<String> out;
+  int start = 0;
+  while (start <= (int)list.length() && list.length()) {
+    int comma = list.indexOf(',', start);
+    if (comma < 0) comma = list.length();
+    String item = list.substring(start, comma);
+    item.trim();
+    out.push_back(item);
+    start = comma + 1;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Direct flashing: the files of a multipart upload go straight to the target,
+// nothing is stored. Query: offsets=0x1000,0x10000 sizes=<bytes>,<bytes>
+// (one entry per file part, in upload order), optional names=, plus baud,
+// flashSize, verify and reset as for /api/flash. The response comes once
+// the job has finished and carries its result.
+
+static struct {
+  bool started = false;  // first file part seen
+  bool job = false;      // this request started a flash job
+  bool active = false;   // job running and taking data
+  size_t part = 0;       // index of the current file part
+  uint32_t got = 0;      // bytes received for the current part
+  String error;
+  std::vector<FlashImage> images;
+} direct;
+
+static void resetDirect() {
+  direct.started = direct.job = direct.active = false;
+  direct.part = 0;
+  direct.got = 0;
+  direct.error = "";
+  direct.images.clear();
+}
+
+static void failDirect(const String &err) {
+  if (direct.error.isEmpty()) direct.error = err;
+  if (direct.active) flasher.streamAbort();
+  direct.active = false;
+}
+
+static void startDirect() {
+  std::vector<String> offsets = splitList(server.arg("offsets"));
+  std::vector<String> sizes = splitList(server.arg("sizes"));
+  std::vector<String> names = splitList(server.arg("names"));
+  if (offsets.empty() || offsets.size() != sizes.size())
+    return failDirect("offsets and sizes must list one entry per file");
+  for (size_t i = 0; i < offsets.size(); i++) {
+    FlashImage img;
+    if (!parseNumber(offsets[i], img.offset) || !parseNumber(sizes[i], img.size))
+      return failDirect("invalid offset or size: " + offsets[i] + " / " + sizes[i]);
+    img.name = i < names.size() && names[i].length() ? sanitizeName(names[i]) : "image" + String(i + 1);
+    direct.images.push_back(img);
+  }
+  String err;
+  if (!flasher.startStream(direct.images, flashOptionsFromRequest(), err)) return failDirect(err);
+  direct.job = direct.active = true;
+}
+
+static void handleDirectData() {
+  if (!isMultipartUpload()) return;
+  HTTPUpload &up = server.upload();
+  switch (up.status) {
+    case UPLOAD_FILE_START:
+      if (!direct.started) {
+        direct.started = true;
+        startDirect();
+      } else if (direct.active) {
+        direct.part++;
+      }
+      direct.got = 0;
+      if (direct.active && direct.part >= direct.images.size())
+        failDirect("more files than offsets");
+      break;
+    case UPLOAD_FILE_WRITE:
+      if (!direct.active) break;  // job failed: drop the rest
+      if (direct.got + up.currentSize > direct.images[direct.part].size) {
+        failDirect(direct.images[direct.part].name + " is larger than its declared size");
+        break;
+      }
+      direct.got += up.currentSize;
+      if (!flasher.streamWrite(up.buf, up.currentSize)) direct.active = false;
+      break;
+    case UPLOAD_FILE_END:
+      if (direct.active && direct.got != direct.images[direct.part].size)
+        failDirect(direct.images[direct.part].name + " is smaller than its declared size");
+      break;
+    case UPLOAD_FILE_ABORTED:
+      failDirect("upload aborted");
+      resetDirect();
+      break;
+  }
+}
+
+static void handleDirectDone() {
+  if (direct.active && direct.part + 1 < direct.images.size())
+    failDirect("fewer files than offsets");
+  String err = direct.error;
+  bool ok = false;
+  if (!direct.started) {
+    err = "no file received";
+  } else if (direct.job) {
+    String jobErr;
+    ok = flasher.waitForResult(180000, jobErr) && err.isEmpty();
+    if (err.isEmpty()) err = jobErr;
+  }
+  resetDirect();
+  JsonDocument doc;
+  doc["ok"] = ok;
+  if (!ok) doc["error"] = err.length() ? err : String("flashing failed");
+  sendJson(ok ? 200 : 400, doc);
+}
+
 // Starts a flash job for a comma-separated list of stored files. Options come
 // from the request: baud, flashSize, verify, reset. Returns an HTTP status.
 static int startFlashFromRequest(const String &list, String &err) {
@@ -289,14 +427,7 @@ static int startFlashFromRequest(const String &list, String &err) {
     images.push_back(img);
   }
 
-  FlashOptions opts;
-  uint32_t v;
-  if (parseNumber(server.arg("baud"), v)) opts.baud = v;
-  if (parseNumber(server.arg("flashSize"), v)) opts.flashSize = v;
-  if (server.hasArg("verify")) opts.verify = server.arg("verify") != "0";
-  if (server.hasArg("reset")) opts.resetAfter = server.arg("reset") != "0";
-
-  return flasher.startFlash(images, opts, err) ? 200 : 409;
+  return flasher.startFlash(images, flashOptionsFromRequest(), err) ? 200 : 409;
 }
 
 static void handleFlash() {
@@ -529,6 +660,7 @@ static void setupRoutes() {
   server.on("/api/upload", HTTP_POST, handleUploadDone, handleUploadData);
   server.on("/api/delete", HTTP_POST, handleDelete);
   server.on("/api/flash", HTTP_POST, handleFlash);
+  server.on("/api/flash-direct", HTTP_POST, handleDirectDone, handleDirectData);
   server.on("/api/detect", HTTP_POST, [] { handleSimpleJob(&Flasher::startDetect); });
   server.on("/api/reset", HTTP_POST, [] { handleSimpleJob(&Flasher::startReset); });
   server.on("/api/cancel", HTTP_POST, [] {
@@ -566,6 +698,8 @@ void setup() {
 
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   setupRoutes();
+  static const char *headers[] = {"Content-Type"};
+  server.collectHeaders(headers, 1);
   server.begin();
   Serial.printf("Web UI: http://%s/ or http://%s.local/ (type 'help' for serial commands)\n",
                 wifi.ip().toString().c_str(), HOSTNAME);

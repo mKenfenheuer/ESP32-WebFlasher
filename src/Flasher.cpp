@@ -17,6 +17,7 @@ void Flasher::begin(const TargetPins &pins) {
   _loader.begin(pins, EspLoader::kRomBaud);
   _uartReady = true;
   _uartBaud = EspLoader::kRomBaud;
+  _stream = xStreamBufferCreate(16 * 1024, 1);
   xTaskCreatePinnedToCore(taskEntry, "flasher", 8192, this, 2, &_task, ARDUINO_RUNNING_CORE);
   log("Flasher ready (RX %d, TX %d, EN %d, BOOT %d)", pins.rx, pins.tx, pins.en, pins.boot);
 }
@@ -61,7 +62,10 @@ bool Flasher::submit(std::unique_ptr<Job> job, String &err) {
   return true;
 }
 
-bool Flasher::startFlash(std::vector<FlashImage> images, const FlashOptions &opts, String &err) {
+// Checks alignment, flash size and overlaps. Takes a copy: sorting must not
+// change the write order of a stream job.
+bool Flasher::validateImages(std::vector<FlashImage> images, const FlashOptions &opts,
+                             String &err) {
   if (images.empty()) {
     err = "no images selected";
     return false;
@@ -82,9 +86,85 @@ bool Flasher::startFlash(std::vector<FlashImage> images, const FlashOptions &opt
       err = img.name + " overlaps " + images[i + 1].name;
       return false;
     }
+    if (img.size == 0) {
+      err = img.name + " is empty";
+      return false;
+    }
   }
+  return true;
+}
+
+bool Flasher::startFlash(std::vector<FlashImage> images, const FlashOptions &opts, String &err) {
+  if (!validateImages(images, opts, err)) return false;
+  std::sort(images.begin(), images.end(),
+            [](const FlashImage &a, const FlashImage &b) { return a.offset < b.offset; });
   std::unique_ptr<Job> job(new Job{JobType::Flash, std::move(images), opts});
   return submit(std::move(job), err);
+}
+
+bool Flasher::startStream(std::vector<FlashImage> images, const FlashOptions &opts, String &err) {
+  if (!validateImages(images, opts, err)) return false;
+  if (busy()) {
+    err = "a job is already running";
+    return false;
+  }
+  xStreamBufferReset(_stream);  // nobody reads or writes while idle
+  _streamAborted = false;
+  _streamOpen = true;
+  std::unique_ptr<Job> job(new Job{JobType::Stream, std::move(images), opts});
+  if (!submit(std::move(job), err)) {
+    _streamOpen = false;
+    return false;
+  }
+  return true;
+}
+
+bool Flasher::streamWrite(const uint8_t *data, size_t len) {
+  while (len > 0) {
+    if (!_streamOpen) return false;
+    size_t sent = xStreamBufferSend(_stream, data, len, pdMS_TO_TICKS(200));
+    data += sent;
+    len -= sent;
+  }
+  return true;
+}
+
+void Flasher::streamAbort() { _streamAborted = true; }
+
+// Reads exactly len bytes of streamed image data.
+bool Flasher::readStream(uint8_t *buf, size_t len, String &err) {
+  size_t have = 0;
+  uint32_t lastData = millis();
+  while (have < len) {
+    if (_cancel) {
+      err = "cancelled";
+      return false;
+    }
+    size_t n = xStreamBufferReceive(_stream, buf + have, len - have, pdMS_TO_TICKS(200));
+    if (n > 0) {
+      have += n;
+      lastData = millis();
+    } else if (_streamAborted) {
+      err = "upload aborted";
+      return false;
+    } else if (millis() - lastData > 30000) {
+      err = "upload stalled (no data for 30 s)";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Flasher::waitForResult(uint32_t timeoutMs, String &err) {
+  uint32_t start = millis();
+  while (busy() && millis() - start < timeoutMs) delay(20);
+  std::lock_guard<std::mutex> lock(_mtx);
+  if (_state == State::Busy) {
+    err = "job still running";
+    return false;
+  }
+  err = _error;
+  return _state == State::Ok;
 }
 
 bool Flasher::startDetect(String &err) {
@@ -206,7 +286,8 @@ void Flasher::run(Job &job) {
   String err;
   bool ok = true;
   switch (job.type) {
-    case JobType::Flash: ok = runFlash(job, err); break;
+    case JobType::Flash:
+    case JobType::Stream: ok = runFlash(job, err); break;
     case JobType::Detect: ok = runDetect(err); break;
     case JobType::Reset: ok = runReset(err); break;
   }
@@ -214,6 +295,7 @@ void Flasher::run(Job &job) {
     _loader.releasePins();
     log("ERROR: %s", err.c_str());
   }
+  _streamOpen = false;  // stop accepting streamed data
 
   std::lock_guard<std::mutex> lock(_mtx);
   _state = ok ? State::Ok : State::Error;
@@ -303,13 +385,17 @@ bool Flasher::runFlash(Job &job, String &err) {
   uint32_t done = 0;
   uint32_t started = millis();
 
+  const bool stream = job.type == JobType::Stream;
   for (const FlashImage &img : job.images) {
-    File f = LittleFS.open(img.path, "r");
-    if (!f) {
-      err = "cannot open " + img.path;
-      return false;
+    File f;
+    if (!stream) {
+      f = LittleFS.open(img.path, "r");
+      if (!f) {
+        err = "cannot open " + img.path;
+        return false;
+      }
     }
-    uint32_t size = f.size();
+    uint32_t size = stream ? img.size : f.size();
     if (size == 0) {
       err = img.name + " is empty";
       return false;
@@ -332,8 +418,10 @@ bool Flasher::runFlash(Job &job, String &err) {
         return false;
       }
       size_t want = std::min<uint32_t>(remaining, EspLoader::kBlockSize);
-      size_t n = f.read(block, want);
-      if (n != want) {
+      size_t n = want;
+      if (stream) {
+        if (!readStream(block, want, err)) return false;
+      } else if (f.read(block, want) != want) {
         err = "read error in " + img.name;
         return false;
       }
@@ -347,7 +435,7 @@ bool Flasher::runFlash(Job &job, String &err) {
       done += n;
       setProgress(done, total);
     }
-    f.close();
+    if (f) f.close();
     md5.calculate();
     String localMd5 = md5.toString();
     log("Wrote %s (%lu bytes) at %s", img.name.c_str(), (unsigned long)size, where);
